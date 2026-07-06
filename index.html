@@ -1,0 +1,502 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>Cloudflare IP Scanner for V2Ray</title>
+    <!-- Bootstrap 5 for clean UI -->
+    <link href="https://cdn.jsdelivr.net/npm/bootstrap@5.3.0-alpha3/dist/css/bootstrap.min.css" rel="stylesheet" />
+    <!-- Font Awesome for icons -->
+    <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.0.0-beta3/css/all.min.css" />
+    <style>
+        .copy-btn {
+            cursor: pointer;
+            transition: 0.2s;
+        }
+        .copy-btn:hover {
+            color: #0d6efd;
+            transform: scale(1.1);
+        }
+        .ip-item {
+            display: flex;
+            align-items: center;
+            justify-content: space-between;
+            padding: 0.5rem 0.75rem;
+            border-bottom: 1px solid #f0f0f0;
+        }
+        .ip-item:last-child {
+            border-bottom: none;
+        }
+        .ip-text {
+            font-family: 'Courier New', monospace;
+            font-weight: 500;
+        }
+        .ip-delay {
+            font-size: 0.85rem;
+            color: #6c757d;
+        }
+        .scan-stats {
+            font-size: 0.9rem;
+        }
+        #resultContainer {
+            max-height: 500px;
+            overflow-y: auto;
+            border: 1px solid #dee2e6;
+            border-radius: 0.375rem;
+            padding: 0.25rem 0;
+        }
+        .badge-port {
+            font-size: 0.7rem;
+            margin-right: 0.5rem;
+        }
+    </style>
+</head>
+<body>
+
+<div class="container py-4">
+    <h1 class="h3 mb-3"><i class="fas fa-cloud me-2"></i>Cloudflare IP Scanner</h1>
+    <p class="text-muted small">Scan Cloudflare edge IPs to find working endpoints for V2Ray / Cloudflare Workers.</p>
+
+    <!-- Protocol warning -->
+    <div id="protocolWarning" class="alert alert-warning d-none" role="alert">
+        <i class="fas fa-exclamation-triangle me-2"></i>
+        <span id="warningMsg">Your page is served over HTTPS. Testing <strong>port 80 (HTTP)</strong> may be blocked by the browser due to mixed content. Consider opening this page over HTTP or using a local file.</span>
+    </div>
+
+    <!-- Controls -->
+    <div class="row g-3 mb-4 align-items-end">
+        <div class="col-md-3">
+            <label for="ipCountSelect" class="form-label">Number of IPs to scan</label>
+            <select id="ipCountSelect" class="form-select">
+                <option value="10">10</option>
+                <option value="50" selected>50</option>
+                <option value="100">100</option>
+                <option value="200">200</option>
+                <option value="500">500</option>
+                <option value="1000">1,000</option>
+                <option value="0">All (may be slow)</option>
+            </select>
+        </div>
+        <div class="col-md-3">
+            <label class="form-label">Ports to test</label>
+            <div class="form-check">
+                <input class="form-check-input" type="checkbox" id="port80" checked />
+                <label class="form-check-label" for="port80">Non‑TLS (80)</label>
+            </div>
+            <div class="form-check">
+                <input class="form-check-input" type="checkbox" id="port443" checked />
+                <label class="form-check-label" for="port443">TLS (443)</label>
+            </div>
+        </div>
+        <div class="col-md-3">
+            <label class="form-label">&nbsp;</label>
+            <div>
+                <button id="startBtn" class="btn btn-primary me-2"><i class="fas fa-play me-1"></i>Start</button>
+                <button id="stopBtn" class="btn btn-outline-danger" disabled><i class="fas fa-stop me-1"></i>Stop</button>
+            </div>
+        </div>
+        <div class="col-md-3 text-md-end">
+            <button id="copyAllBtn" class="btn btn-outline-success" disabled><i class="fas fa-copy me-1"></i>Copy All Working</button>
+        </div>
+    </div>
+
+    <!-- Stats -->
+    <div class="d-flex flex-wrap gap-3 mb-3 scan-stats">
+        <span><strong>Status:</strong> <span id="statusText">Idle</span></span>
+        <span><strong>Tested:</strong> <span id="testedCount">0</span></span>
+        <span><strong>Working:</strong> <span id="workingCount">0</span></span>
+        <span><strong>Total IPs loaded:</strong> <span id="totalLoaded">0</span></span>
+    </div>
+
+    <!-- Results -->
+    <div id="resultContainer">
+        <div class="text-center text-muted py-5" id="placeholderMsg">
+            <i class="fas fa-search fa-2x d-block mb-2"></i>
+            Click "Start" to begin scanning.
+        </div>
+    </div>
+
+    <!-- Hidden template for a result item -->
+    <template id="resultItemTemplate">
+        <div class="ip-item">
+            <div>
+                <span class="ip-text"></span>
+                <span class="badge bg-secondary badge-port"></span>
+                <span class="ip-delay ms-2"></span>
+            </div>
+            <div>
+                <span class="copy-btn text-secondary me-2" title="Copy this IP:port"><i class="fas fa-copy"></i></span>
+            </div>
+        </div>
+    </template>
+</div>
+
+<script>
+    (function() {
+        'use strict';
+
+        // DOM refs
+        const startBtn = document.getElementById('startBtn');
+        const stopBtn = document.getElementById('stopBtn');
+        const copyAllBtn = document.getElementById('copyAllBtn');
+        const statusText = document.getElementById('statusText');
+        const testedCount = document.getElementById('testedCount');
+        const workingCount = document.getElementById('workingCount');
+        const totalLoaded = document.getElementById('totalLoaded');
+        const resultContainer = document.getElementById('resultContainer');
+        const placeholderMsg = document.getElementById('placeholderMsg');
+        const ipCountSelect = document.getElementById('ipCountSelect');
+        const port80Check = document.getElementById('port80');
+        const port443Check = document.getElementById('port443');
+        const protocolWarning = document.getElementById('protocolWarning');
+        const warningMsg = document.getElementById('warningMsg');
+
+        // State
+        let allIPs = [];
+        let workingIPs = [];
+        let isScanning = false;
+        let stopRequested = false;
+        let abortControllers = []; // for pending requests
+        let testedTotal = 0;
+
+        // Configuration
+        const CONCURRENT = 20;          // number of parallel requests
+        const REQUEST_TIMEOUT = 5000;   // ms
+
+        // --------------------------------------------------------------------
+        // Helper: fetch Cloudflare IP list
+        async function fetchCloudflareIPs() {
+            try {
+                const resp = await fetch('https://www.cloudflare.com/ips-v4');
+                if (!resp.ok) throw new Error('Failed to fetch IP list');
+                const text = await resp.text();
+                const lines = text.split(/\r?\n/).filter(line => line.trim() !== '');
+                // Parse CIDR and generate all IPs
+                const ipList = [];
+                for (const cidr of lines) {
+                    const ips = cidrToIPs(cidr);
+                    ipList.push(...ips);
+                }
+                return ipList;
+            } catch (err) {
+                console.error('Error fetching Cloudflare IPs:', err);
+                throw new Error('Could not load Cloudflare IP list. Please try again later.');
+            }
+        }
+
+        // Convert CIDR (e.g., "192.168.0.0/24") to array of IP strings
+        function cidrToIPs(cidr) {
+            const [base, mask] = cidr.split('/');
+            const maskNum = parseInt(mask, 10);
+            if (isNaN(maskNum) || maskNum < 0 || maskNum > 32) return [];
+
+            const parts = base.split('.').map(Number);
+            if (parts.length !== 4 || parts.some(p => isNaN(p) || p < 0 || p > 255)) return [];
+
+            const ip = (parts[0] << 24) + (parts[1] << 16) + (parts[2] << 8) + parts[3];
+            const hostBits = 32 - maskNum;
+            const totalHosts = Math.pow(2, hostBits);
+            const network = ip & (0xFFFFFFFF << hostBits);
+            const broadcast = network + totalHosts - 1;
+
+            const result = [];
+            // Skip network and broadcast addresses for /31 and /32? Actually we'll include all.
+            for (let i = 0; i < totalHosts; i++) {
+                const addr = network + i;
+                const octets = [
+                    (addr >>> 24) & 0xFF,
+                    (addr >>> 16) & 0xFF,
+                    (addr >>> 8) & 0xFF,
+                    addr & 0xFF
+                ];
+                result.push(octets.join('.'));
+            }
+            return result;
+        }
+
+        // Shuffle array (Fisher-Yates)
+        function shuffleArray(arr) {
+            for (let i = arr.length - 1; i > 0; i--) {
+                const j = Math.floor(Math.random() * (i + 1));
+                [arr[i], arr[j]] = [arr[j], arr[i]];
+            }
+            return arr;
+        }
+
+        // --------------------------------------------------------------------
+        // Test a single IP:port combination
+        function testEndpoint(ip, port) {
+            return new Promise((resolve) => {
+                const isTLS = (port === 443);
+                const protocol = isTLS ? 'https' : 'http';
+                const url = `${protocol}://${ip}/cdn-cgi/trace`;
+
+                const controller = new AbortController();
+                const signal = controller.signal;
+                const timeoutId = setTimeout(() => {
+                    controller.abort();
+                }, REQUEST_TIMEOUT);
+
+                const startTime = performance.now();
+
+                fetch(url, {
+                    mode: 'cors',        // try to get actual response
+                    signal: signal,
+                    headers: {
+                        'Accept': 'text/plain',
+                    }
+                })
+                .then(response => {
+                    clearTimeout(timeoutId);
+                    const endTime = performance.now();
+                    const delay = Math.round(endTime - startTime);
+                    if (response.ok) {
+                        resolve({ ip, port, delay, success: true });
+                    } else {
+                        // Not OK (e.g., 404) – still we consider it "working" because the server responded
+                        // But we want a valid response, so we treat 200 only.
+                        // However, many Cloudflare IPs return 200 for /cdn-cgi/trace, so we accept 200.
+                        resolve({ ip, port, delay, success: false });
+                    }
+                })
+                .catch(err => {
+                    clearTimeout(timeoutId);
+                    // Network error, timeout, or certificate error -> treat as failure
+                    resolve({ ip, port, delay: null, success: false });
+                });
+            });
+        }
+
+        // Test a single IP on selected ports
+        async function testIP(ip, ports) {
+            const promises = ports.map(port => testEndpoint(ip, port));
+            const results = await Promise.allSettled(promises);
+            const working = [];
+            for (const result of results) {
+                if (result.status === 'fulfilled' && result.value.success) {
+                    working.push({
+                        ip: result.value.ip,
+                        port: result.value.port,
+                        delay: result.value.delay
+                    });
+                }
+            }
+            return working;
+        }
+
+        // --------------------------------------------------------------------
+        // Main scan function
+        async function startScan() {
+            if (isScanning) return;
+            if (allIPs.length === 0) {
+                alert('IP list is empty. Please reload the page.');
+                return;
+            }
+
+            // Determine selected ports
+            const ports = [];
+            if (port80Check.checked) ports.push(80);
+            if (port443Check.checked) ports.push(443);
+            if (ports.length === 0) {
+                alert('Please select at least one port to test.');
+                return;
+            }
+
+            // Determine how many IPs to scan
+            let count = parseInt(ipCountSelect.value, 10);
+            if (count === 0 || count > allIPs.length) count = allIPs.length;
+
+            // Shuffle and take first 'count'
+            const shuffled = shuffleArray([...allIPs]);
+            const targetIPs = shuffled.slice(0, count);
+
+            // Reset state
+            workingIPs = [];
+            testedTotal = 0;
+            stopRequested = false;
+            isScanning = true;
+
+            // Update UI
+            startBtn.disabled = true;
+            stopBtn.disabled = false;
+            copyAllBtn.disabled = true;
+            statusText.textContent = 'Scanning...';
+            testedCount.textContent = '0';
+            workingCount.textContent = '0';
+            placeholderMsg.style.display = 'none';
+            // Clear previous results
+            const items = resultContainer.querySelectorAll('.ip-item');
+            for (const item of items) item.remove();
+
+            // We'll display results as they come
+            let workingFound = 0;
+            let tested = 0;
+            const total = targetIPs.length;
+
+            // Use a queue of IPs to test
+            const ipQueue = [...targetIPs];
+
+            // Concurrent testing
+            async function worker() {
+                while (ipQueue.length > 0 && !stopRequested) {
+                    const ip = ipQueue.shift();
+                    // Test this IP on all selected ports
+                    const working = await testIP(ip, ports);
+
+                    // Update stats
+                    tested++;
+                    testedTotal = tested;
+                    testedCount.textContent = tested;
+
+                    // Display results for this IP (if any working ports)
+                    for (const w of working) {
+                        workingFound++;
+                        workingIPs.push(w);
+                        workingCount.textContent = workingFound;
+                        appendResultItem(w);
+                    }
+
+                    // Update status
+                    statusText.textContent = `Scanning... ${tested}/${total}`;
+                }
+            }
+
+            // Spawn concurrent workers
+            const workers = [];
+            const workerCount = Math.min(CONCURRENT, total);
+            for (let i = 0; i < workerCount; i++) {
+                workers.push(worker());
+            }
+
+            // Wait for all workers to finish
+            await Promise.all(workers);
+
+            // If stop was requested, we might have exited early
+            if (stopRequested) {
+                statusText.textContent = 'Stopped.';
+            } else {
+                statusText.textContent = 'Scan completed.';
+            }
+
+            // Enable copy all if we have working IPs
+            if (workingIPs.length > 0) {
+                copyAllBtn.disabled = false;
+            }
+
+            // Re-enable start button
+            startBtn.disabled = false;
+            stopBtn.disabled = true;
+            isScanning = false;
+        }
+
+        // Append a result item to the UI
+        function appendResultItem(item) {
+            const template = document.getElementById('resultItemTemplate');
+            const clone = template.content.cloneNode(true);
+            const container = clone.querySelector('.ip-item');
+            const ipSpan = container.querySelector('.ip-text');
+            const badge = container.querySelector('.badge-port');
+            const delaySpan = container.querySelector('.ip-delay');
+            const copyBtn = container.querySelector('.copy-btn');
+
+            ipSpan.textContent = item.ip;
+            badge.textContent = `Port ${item.port}`;
+            delaySpan.textContent = `${item.delay} ms`;
+
+            // Copy functionality
+            copyBtn.addEventListener('click', function(e) {
+                e.stopPropagation();
+                const text = `${item.ip}:${item.port}`;
+                navigator.clipboard.writeText(text).then(() => {
+                    // Optional feedback
+                    const icon = this.querySelector('i');
+                    const original = icon.className;
+                    icon.className = 'fas fa-check';
+                    setTimeout(() => { icon.className = original; }, 800);
+                }).catch(err => {
+                    console.error('Copy failed:', err);
+                    alert('Could not copy. Please copy manually.');
+                });
+            });
+
+            resultContainer.appendChild(clone);
+        }
+
+        // --------------------------------------------------------------------
+        // Stop scanning
+        function stopScan() {
+            if (!isScanning) return;
+            stopRequested = true;
+            statusText.textContent = 'Stopping...';
+            stopBtn.disabled = true;
+            // Abort all pending requests
+            // We don't have a list of all abort controllers, but we can abort all with a global?
+            // We'll use a signal approach: we can just set stopRequested and workers will stop after current batch.
+            // But also we can try to abort in-flight requests. However, the testIP function creates its own AbortController per request,
+            // we can store them but not necessary as they will timeout or finish.
+            // The stopRequested flag will cause the loop to exit.
+        }
+
+        // --------------------------------------------------------------------
+        // Copy all working IPs
+        function copyAllWorking() {
+            if (workingIPs.length === 0) {
+                alert('No working IPs to copy.');
+                return;
+            }
+            const text = workingIPs.map(w => `${w.ip}:${w.port}`).join('\n');
+            navigator.clipboard.writeText(text).then(() => {
+                // feedback
+                const origText = copyAllBtn.innerHTML;
+                copyAllBtn.innerHTML = '<i class="fas fa-check me-1"></i>Copied!';
+                setTimeout(() => { copyAllBtn.innerHTML = origText; }, 2000);
+            }).catch(err => {
+                console.error('Copy all failed:', err);
+                alert('Failed to copy. Please copy manually from the list.');
+            });
+        }
+
+        // --------------------------------------------------------------------
+        // Initialize: load IPs and set up UI
+        async function init() {
+            try {
+                statusText.textContent = 'Loading IP list...';
+                allIPs = await fetchCloudflareIPs();
+                totalLoaded.textContent = allIPs.length;
+                statusText.textContent = 'Idle';
+            } catch (err) {
+                console.error(err);
+                alert('Failed to load Cloudflare IPs: ' + err.message);
+                statusText.textContent = 'Error loading IPs';
+            }
+
+            // Check protocol for mixed content warning
+            if (window.location.protocol === 'https:') {
+                protocolWarning.classList.remove('d-none');
+                // If both ports selected, warn specifically
+                if (port80Check.checked) {
+                    warningMsg.innerHTML = 'Your page is served over HTTPS. Testing <strong>port 80 (HTTP)</strong> may be blocked by the browser due to mixed content. Consider opening this page over HTTP or using a local file.';
+                } else {
+                    warningMsg.innerHTML = 'Your page is served over HTTPS. This is fine for port 443 (TLS), but port 80 (HTTP) is disabled.';
+                }
+            } else {
+                protocolWarning.classList.add('d-none');
+            }
+
+            // Event listeners
+            startBtn.addEventListener('click', startScan);
+            stopBtn.addEventListener('click', stopScan);
+            copyAllBtn.addEventListener('click', copyAllWorking);
+
+            // Disable stop button initially
+            stopBtn.disabled = true;
+            copyAllBtn.disabled = true;
+        }
+
+        // Run init
+        init();
+
+    })();
+</script>
+</body>
+</html>

@@ -78,7 +78,6 @@
                 <option value="200">200</option>
                 <option value="500">500</option>
                 <option value="1000">1,000</option>
-                <option value="0">All (may be slow)</option>
             </select>
         </div>
         <div class="col-md-3">
@@ -117,10 +116,10 @@
 
     <!-- Stats -->
     <div class="d-flex flex-wrap gap-3 mb-3 scan-stats">
-        <span><strong>Status:</strong> <span id="statusText">Idle</span></span>
+        <span><strong>Status:</strong> <span id="statusText">Ready</span></span>
         <span><strong>Tested:</strong> <span id="testedCount">0</span></span>
         <span><strong>Working:</strong> <span id="workingCount">0</span></span>
-        <span><strong>Total IPs loaded:</strong> <span id="totalLoaded">0</span></span>
+        <span><strong>Available ranges:</strong> <span id="totalRanges">0</span></span>
     </div>
 
     <!-- Results -->
@@ -158,7 +157,7 @@
         const statusText = document.getElementById('statusText');
         const testedCount = document.getElementById('testedCount');
         const workingCount = document.getElementById('workingCount');
-        const totalLoaded = document.getElementById('totalLoaded');
+        const totalRanges = document.getElementById('totalRanges');
         const resultContainer = document.getElementById('resultContainer');
         const placeholderMsg = document.getElementById('placeholderMsg');
         const ipCountSelect = document.getElementById('ipCountSelect');
@@ -170,7 +169,6 @@
         const warningMsg = document.getElementById('warningMsg');
 
         // State
-        let allIPs = [];
         let workingIPs = [];
         let isScanning = false;
         let stopRequested = false;
@@ -182,7 +180,7 @@
         const REQUEST_TIMEOUT = 5000;
 
         // --------------------------------------------------------------------
-        // Complete Cloudflare IP ranges (both IPv4 and IPv6)
+        // Complete Cloudflare IP ranges
         const CLOUDFLARE_IPV4_RANGES = [
             '173.245.48.0/20',
             '103.21.244.0/22',
@@ -212,159 +210,36 @@
         ];
 
         // --------------------------------------------------------------------
-        // Fetch Cloudflare IPs from multiple sources
-        async function fetchCloudflareIPs() {
-            const ipList = [];
-            let ipv4Count = 0;
-            let ipv6Count = 0;
-
-            // Generate IPv4 IPs from predefined ranges
-            if (ipv4Check.checked) {
-                for (const cidr of CLOUDFLARE_IPV4_RANGES) {
-                    const ips = cidrToIPs(cidr);
-                    ipList.push(...ips);
-                    ipv4Count += ips.length;
-                }
-            }
-
-            // Generate IPv6 IPs from predefined ranges
-            if (ipv6Check.checked) {
-                for (const cidr of CLOUDFLARE_IPV6_RANGES) {
-                    const ips = cidrToIPs(cidr);
-                    ipList.push(...ips);
-                    ipv6Count += ips.length;
-                }
-            }
-
-            // Also try to fetch live IPs from Cloudflare's API
-            try {
-                if (ipv4Check.checked) {
-                    const resp = await fetch('https://www.cloudflare.com/ips-v4');
-                    if (resp.ok) {
-                        const text = await resp.text();
-                        const lines = text.split(/\r?\n/).filter(line => line.trim() !== '');
-                        // Only add if not already in our predefined list
-                        for (const cidr of lines) {
-                            if (!CLOUDFLARE_IPV4_RANGES.includes(cidr)) {
-                                const ips = cidrToIPs(cidr);
-                                ipList.push(...ips);
-                                ipv4Count += ips.length;
-                            }
-                        }
-                    }
-                }
-                
-                if (ipv6Check.checked) {
-                    const resp = await fetch('https://www.cloudflare.com/ips-v6');
-                    if (resp.ok) {
-                        const text = await resp.text();
-                        const lines = text.split(/\r?\n/).filter(line => line.trim() !== '');
-                        for (const cidr of lines) {
-                            if (!CLOUDFLARE_IPV6_RANGES.includes(cidr)) {
-                                const ips = cidrToIPs(cidr);
-                                ipList.push(...ips);
-                                ipv6Count += ips.length;
-                            }
-                        }
-                    }
-                }
-            } catch (err) {
-                console.warn('Could not fetch live IPs from Cloudflare, using predefined ranges only:', err);
-            }
-
-            return { ips: ipList, ipv4Count, ipv6Count };
+        // Convert IP to number for random generation
+        function ipToNumber(ip) {
+            const parts = ip.split('.').map(Number);
+            return (parts[0] << 24) + (parts[1] << 16) + (parts[2] << 8) + parts[3];
         }
 
-        // Convert CIDR to array of IP strings (supports both IPv4 and IPv6)
-        function cidrToIPs(cidr) {
+        function numberToIP(num) {
+            return [
+                (num >>> 24) & 0xFF,
+                (num >>> 16) & 0xFF,
+                (num >>> 8) & 0xFF,
+                num & 0xFF
+            ].join('.');
+        }
+
+        // Generate a random IPv4 from a CIDR range
+        function randomIPv4FromCIDR(cidr) {
             const [base, maskStr] = cidr.split('/');
             const mask = parseInt(maskStr, 10);
-            
-            // Check if it's IPv6
-            if (base.includes(':')) {
-                return cidrToIPv6s(base, mask);
-            } else {
-                return cidrToIPv4s(base, mask);
-            }
-        }
-
-        // Convert IPv4 CIDR to array of IPs
-        function cidrToIPv4s(base, mask) {
-            if (isNaN(mask) || mask < 0 || mask > 32) return [];
-            
-            const parts = base.split('.').map(Number);
-            if (parts.length !== 4 || parts.some(p => isNaN(p) || p < 0 || p > 255)) return [];
-            
-            const ip = (parts[0] << 24) + (parts[1] << 16) + (parts[2] << 8) + parts[3];
             const hostBits = 32 - mask;
             const totalHosts = Math.pow(2, hostBits);
-            
-            // For large ranges (> 65536 IPs), limit to avoid memory issues
-            if (totalHosts > 65536) {
-                console.warn(`Range ${base}/${mask} is too large (${totalHosts} IPs), sampling every ${Math.floor(totalHosts/1000)}th IP`);
-                const sampleRate = Math.floor(totalHosts / 1000);
-                const result = [];
-                const network = ip & (0xFFFFFFFF << hostBits);
-                for (let i = 0; i < totalHosts; i += sampleRate) {
-                    const addr = network + i;
-                    const octets = [
-                        (addr >>> 24) & 0xFF,
-                        (addr >>> 16) & 0xFF,
-                        (addr >>> 8) & 0xFF,
-                        addr & 0xFF
-                    ];
-                    result.push(octets.join('.'));
-                }
-                return result;
-            }
-            
-            const result = [];
-            const network = ip & (0xFFFFFFFF << hostBits);
-            for (let i = 0; i < totalHosts; i++) {
-                const addr = network + i;
-                const octets = [
-                    (addr >>> 24) & 0xFF,
-                    (addr >>> 16) & 0xFF,
-                    (addr >>> 8) & 0xFF,
-                    addr & 0xFF
-                ];
-                result.push(octets.join('.'));
-            }
-            return result;
+            const baseNum = ipToNumber(base);
+            const networkMask = ~((1 << hostBits) - 1);
+            const network = baseNum & networkMask;
+            const randomHost = Math.floor(Math.random() * totalHosts);
+            return numberToIP(network + randomHost);
         }
 
-        // Convert IPv6 CIDR to array of IPs (limited sampling for large ranges)
-        function cidrToIPv6s(base, mask) {
-            if (isNaN(mask) || mask < 0 || mask > 128) return [];
-            
-            // Expand IPv6 address
-            const fullAddr = expandIPv6(base);
-            const hostBits = 128 - mask;
-            const totalHosts = BigInt(Math.pow(2, Math.min(hostBits, 53))); // Limit to safe integer range
-            
-            // For IPv6, sample intelligently due to huge address space
-            const maxSample = 1000;
-            let sampleCount = Math.min(Number(totalHosts), maxSample);
-            
-            const result = [];
-            const baseBigInt = ipv6ToBigInt(fullAddr);
-            const networkMask = (BigInt(1) << BigInt(128 - mask)) - BigInt(1);
-            const network = baseBigInt & ~networkMask;
-            
-            for (let i = 0; i < sampleCount; i++) {
-                const offset = totalHosts > maxSample ? 
-                    BigInt(Math.floor(Math.random() * Number(totalHosts))) : 
-                    BigInt(i);
-                const addr = network + offset;
-                result.push(bigIntToIPv6(addr));
-            }
-            
-            return result;
-        }
-
-        // Expand compressed IPv6 address
+        // Expand IPv6 address
         function expandIPv6(addr) {
-            // Handle :: compression
             if (addr.includes('::')) {
                 const parts = addr.split('::');
                 const left = parts[0] ? parts[0].split(':') : [];
@@ -377,33 +252,120 @@
             return addr.split(':').map(part => part.padStart(4, '0')).join(':');
         }
 
-        // Convert IPv6 to BigInt
-        function ipv6ToBigInt(addr) {
+        // Generate a random IPv6 from a CIDR range
+        function randomIPv6FromCIDR(cidr) {
+            const [base, maskStr] = cidr.split('/');
+            const mask = parseInt(maskStr, 10);
+            const fullAddr = expandIPv6(base);
+            const parts = fullAddr.split(':');
+            
+            // Convert to array of numbers
+            const addrParts = parts.map(p => parseInt(p, 16));
+            
+            // Calculate how many bits are fixed vs random
+            const fixedBits = mask;
+            const randomBits = 128 - mask;
+            
+            // Generate random host part
+            const randomPart = new BigInt64Array(1);
+            if (randomBits <= 64) {
+                randomPart[0] = BigInt(Math.floor(Math.random() * Math.pow(2, randomBits)));
+            } else {
+                // For very large ranges, limit randomness
+                randomPart[0] = BigInt(Math.floor(Math.random() * Math.pow(2, 64)));
+            }
+            
+            // Apply the random part to the address
+            const resultParts = [...addrParts];
+            let bitsRemaining = randomBits;
+            let partIndex = 7;
+            
+            while (bitsRemaining > 0 && partIndex >= 0) {
+                const bitsInPart = Math.min(16, bitsRemaining);
+                const mask = (1 << bitsInPart) - 1;
+                const randomValue = Math.floor(Math.random() * (mask + 1));
+                resultParts[partIndex] = (resultParts[partIndex] & ~mask) | randomValue;
+                bitsRemaining -= bitsInPart;
+                partIndex--;
+            }
+            
+            // Compress IPv6
+            return compressIPv6(resultParts.map(p => p.toString(16).padStart(4, '0')).join(':'));
+        }
+
+        // Simple IPv6 compression
+        function compressIPv6(addr) {
             const parts = addr.split(':');
-            let result = BigInt(0);
-            for (const part of parts) {
-                result = (result << BigInt(16)) + BigInt(parseInt(part, 16));
+            // Find longest run of zeros
+            let bestStart = -1;
+            let bestLen = 0;
+            let currentStart = -1;
+            let currentLen = 0;
+            
+            for (let i = 0; i < parts.length; i++) {
+                if (parts[i] === '0000') {
+                    if (currentStart === -1) currentStart = i;
+                    currentLen++;
+                } else {
+                    if (currentLen > bestLen) {
+                        bestLen = currentLen;
+                        bestStart = currentStart;
+                    }
+                    currentStart = -1;
+                    currentLen = 0;
+                }
             }
-            return result;
+            if (currentLen > bestLen) {
+                bestLen = currentLen;
+                bestStart = currentStart;
+            }
+            
+            if (bestLen > 1) {
+                const left = parts.slice(0, bestStart);
+                const right = parts.slice(bestStart + bestLen);
+                const compressed = [...left, '', ...right].join(':');
+                return compressed === ':' ? '::' : compressed.replace(/:::/g, '::');
+            }
+            
+            return parts.map(p => p.replace(/^0+/, '') || '0').join(':');
         }
 
-        // Convert BigInt to IPv6
-        function bigIntToIPv6(num) {
-            const parts = [];
-            for (let i = 0; i < 8; i++) {
-                parts.unshift((num & BigInt(0xFFFF)).toString(16).padStart(4, '0'));
-                num = num >> BigInt(16);
+        // --------------------------------------------------------------------
+        // Generate random IPs from selected ranges
+        function generateRandomIPs(count) {
+            const ipRanges = [];
+            
+            if (ipv4Check.checked) {
+                ipRanges.push(...CLOUDFLARE_IPV4_RANGES.map(range => ({ range, isIPv6: false })));
             }
-            return parts.join(':');
-        }
-
-        // Shuffle array (Fisher-Yates)
-        function shuffleArray(arr) {
-            for (let i = arr.length - 1; i > 0; i--) {
-                const j = Math.floor(Math.random() * (i + 1));
-                [arr[i], arr[j]] = [arr[j], arr[i]];
+            if (ipv6Check.checked) {
+                ipRanges.push(...CLOUDFLARE_IPV6_RANGES.map(range => ({ range, isIPv6: true })));
             }
-            return arr;
+            
+            totalRanges.textContent = ipRanges.length;
+            
+            if (ipRanges.length === 0) {
+                alert('Please select at least one IP version.');
+                return [];
+            }
+            
+            const ips = new Set();
+            const attempts = count * 10; // Max attempts to generate unique IPs
+            
+            for (let i = 0; i < attempts && ips.size < count; i++) {
+                const randomRange = ipRanges[Math.floor(Math.random() * ipRanges.length)];
+                let ip;
+                
+                if (randomRange.isIPv6) {
+                    ip = randomIPv6FromCIDR(randomRange.range);
+                } else {
+                    ip = randomIPv4FromCIDR(randomRange.range);
+                }
+                
+                ips.add(ip);
+            }
+            
+            return Array.from(ips);
         }
 
         // --------------------------------------------------------------------
@@ -437,17 +399,7 @@
                     clearTimeout(timeoutId);
                     const endTime = performance.now();
                     const delay = Math.round(endTime - startTime);
-                    if (response.ok) {
-                        return response.text().then(text => {
-                            // Check if response contains Cloudflare indicators
-                            const isCloudflare = text.includes('cloudflare') || 
-                                               text.includes('Cloudflare') ||
-                                               text.includes('cf-');
-                            resolve({ ip, port, delay, success: true, isIPv6 });
-                        });
-                    } else {
-                        resolve({ ip, port, delay, success: false, isIPv6 });
-                    }
+                    resolve({ ip, port, delay, success: true, isIPv6 });
                 })
                 .catch(err => {
                     clearTimeout(timeoutId);
@@ -482,10 +434,6 @@
         // Main scan function
         async function startScan() {
             if (isScanning) return;
-            if (allIPs.length === 0) {
-                alert('IP list is empty. Please reload the page and select IP versions.');
-                return;
-            }
 
             // Determine selected ports
             const ports = [];
@@ -497,12 +445,10 @@
             }
 
             // Determine how many IPs to scan
-            let count = parseInt(ipCountSelect.value, 10);
-            if (count === 0 || count > allIPs.length) count = allIPs.length;
-
-            // Shuffle and take first 'count'
-            const shuffled = shuffleArray([...allIPs]);
-            const targetIPs = shuffled.slice(0, count);
+            const count = parseInt(ipCountSelect.value, 10);
+            const targetIPs = generateRandomIPs(count);
+            
+            if (targetIPs.length === 0) return;
 
             // Reset state
             workingIPs = [];
@@ -561,7 +507,7 @@
             if (stopRequested) {
                 statusText.textContent = 'Stopped.';
             } else {
-                statusText.textContent = 'Scan completed.';
+                statusText.textContent = `Scan completed. Found ${workingFound} working IPs.`;
             }
 
             if (workingIPs.length > 0) {
@@ -647,36 +593,12 @@
 
         // --------------------------------------------------------------------
         // Initialize
-        async function init() {
-            try {
-                statusText.textContent = 'Loading IP list...';
-                const { ips, ipv4Count, ipv6Count } = await fetchCloudflareIPs();
-                allIPs = ips;
-                
-                let totalMsg = allIPs.length.toLocaleString();
-                if (ipv4Count > 0 && ipv6Count > 0) {
-                    totalMsg += ` (IPv4: ${ipv4Count.toLocaleString()}, IPv6: ~${ipv6Count.toLocaleString()})`;
-                } else if (ipv4Count > 0) {
-                    totalMsg += ` (IPv4 only)`;
-                } else if (ipv6Count > 0) {
-                    totalMsg += ` (IPv6 only)`;
-                }
-                
-                totalLoaded.textContent = totalMsg;
-                statusText.textContent = 'Idle';
-            } catch (err) {
-                console.error(err);
-                alert('Failed to load Cloudflare IPs: ' + err.message);
-                statusText.textContent = 'Error loading IPs';
-            }
-
+        function init() {
             // Check protocol for mixed content warning
             if (window.location.protocol === 'https:') {
                 protocolWarning.classList.remove('d-none');
                 if (port80Check.checked) {
                     warningMsg.innerHTML = 'Your page is served over HTTPS. Testing <strong>port 80 (HTTP)</strong> may be blocked by the browser due to mixed content. Consider opening this page over HTTP or using a local file.';
-                } else {
-                    warningMsg.innerHTML = 'Your page is served over HTTPS. This is fine for port 443 (TLS), but port 80 (HTTP) is disabled.';
                 }
             } else {
                 protocolWarning.classList.add('d-none');
@@ -687,41 +609,23 @@
             stopBtn.addEventListener('click', stopScan);
             copyAllBtn.addEventListener('click', copyAllWorking);
             
-            // Reload IPs when version checkboxes change
-            ipv4Check.addEventListener('change', async () => {
-                if (!isScanning) {
-                    statusText.textContent = 'Reloading IP list...';
-                    const { ips, ipv4Count, ipv6Count } = await fetchCloudflareIPs();
-                    allIPs = ips;
-                    
-                    let totalMsg = allIPs.length.toLocaleString();
-                    if (ipv4Count > 0 && ipv6Count > 0) {
-                        totalMsg += ` (IPv4: ${ipv4Count.toLocaleString()}, IPv6: ~${ipv6Count.toLocaleString()})`;
-                    }
-                    
-                    totalLoaded.textContent = totalMsg;
-                    statusText.textContent = 'Idle';
-                }
-            });
+            // Update range count when checkboxes change
+            function updateRangeCount() {
+                let count = 0;
+                if (ipv4Check.checked) count += CLOUDFLARE_IPV4_RANGES.length;
+                if (ipv6Check.checked) count += CLOUDFLARE_IPV6_RANGES.length;
+                totalRanges.textContent = count;
+            }
             
-            ipv6Check.addEventListener('change', async () => {
-                if (!isScanning) {
-                    statusText.textContent = 'Reloading IP list...';
-                    const { ips, ipv4Count, ipv6Count } = await fetchCloudflareIPs();
-                    allIPs = ips;
-                    
-                    let totalMsg = allIPs.length.toLocaleString();
-                    if (ipv4Count > 0 && ipv6Count > 0) {
-                        totalMsg += ` (IPv4: ${ipv4Count.toLocaleString()}, IPv6: ~${ipv6Count.toLocaleString()})`;
-                    }
-                    
-                    totalLoaded.textContent = totalMsg;
-                    statusText.textContent = 'Idle';
-                }
-            });
-
+            ipv4Check.addEventListener('change', updateRangeCount);
+            ipv6Check.addEventListener('change', updateRangeCount);
+            
+            // Initial range count
+            updateRangeCount();
+            
             stopBtn.disabled = true;
             copyAllBtn.disabled = true;
+            statusText.textContent = 'Ready';
         }
 
         init();
